@@ -24,9 +24,14 @@ All sequence generators are thread-safe, using atomic operations for internal st
 - **N-dimensional spheres**:
   - `Sphere3`: Points on 3-sphere (4D)
   - `SphereN`: Points on n-sphere for arbitrary dimensions
+  - `SphereWrapper`: Adapts `Sphere` to the `SphereGen` interface
+- **Batch generation**: `SphereGen::pop_batch` / `pop_batch_into` generate many
+  points into a flat row-major buffer, and `SphereGen::dim` reports the point size
 - **Integer sequences**: Integer versions of van der Corput and Halton sequences
 - **Thread-safe**: All generators use atomic operations for safe concurrent access
-- **Prime table**: First 1000 prime numbers for use as sequence bases
+- **Prime table**: First 1000 prime numbers for use as sequence bases, exposed via
+  `PRIME_TABLE` and `dummy(index)`
+- **CLI and logging**: An `ldsgen` binary plus file/`log`/`tracing` logging helpers
 
 ## Installation
 
@@ -92,6 +97,29 @@ println!("n-sphere point: {:?}", point_n); // 5D point on unit 4-sphere
 
 The sphere generators use thread-safe lazy initialization and caching for optimal performance in concurrent environments.
 
+### Batch Generation
+
+`SphereGen` exposes a fixed-stride batch API equivalent to the C++ `pop_batch`
+overloads:
+
+```rust
+use lds_rs::sphere_n::{Sphere3, SphereGen};
+
+let mut sgen = Sphere3::new(&[2, 3, 5]);
+sgen.reseed(0);
+
+// Allocate a fresh row-major buffer: n * dim() values.
+let points = sgen.pop_batch(10);
+assert_eq!(points.len(), 10 * sgen.dim());
+
+// Or fill a caller-provided buffer (avoids an allocation).
+let mut buffer = vec![0.0; 10 * Sphere3::dim()];
+sgen.pop_batch_into(10, &mut buffer);
+```
+
+`Sphere3` also provides `pop_array()`, which returns `[f64; 4]` without a heap
+allocation.
+
 ### Integer Sequences
 
 ```rust
@@ -149,9 +177,14 @@ for handle in handles {
 
 ### N-Dimensional Sphere Types (in `sphere_n` module)
 
-- `sphere_n::SphereGen`: Thread-safe trait for sphere generators (implements Send)
+- `sphere_n::SphereGen`: Thread-safe trait for sphere generators (`pop`, `reseed`,
+  `dim`, `pop_batch`, `pop_batch_into`)
 - `sphere_n::Sphere3`: Thread-safe 3-sphere (4D) sequence generator
 - `sphere_n::SphereN`: Thread-safe N-sphere sequence generator for arbitrary dimensions
+- `sphere_n::SphereWrapper`: Adapts `Sphere` to the `SphereGen` interface
+- `sphere_n::linspace`, `sphere_n::simple_interp`, `sphere_n::get_tp`: Interpolation
+  helpers shared with the C++ implementation
+- `sphere_n::X`, `NEG_COSINE`, `SINE`, `F2`: Precomputed sphere mapping tables
 
 ### Integer Types (in `ilds` module)
 
@@ -161,7 +194,39 @@ for handle in handles {
 ### Constants
 
 - `TWO_PI`: Constant for 2π
+- `MAX_DIGITS` / `MAX_REVERSE_BITS`: Maximum number of reversed digits (64)
+- `MAPPING_FACTOR`: Factor for mapping `[0, 1]` onto `[-1, 1]`
 - `PRIME_TABLE`: First 1000 prime numbers
+- `sphere_n::TABLE_SIZE`: Number of interpolation points (300)
+- `sphere_n::PI` / `sphere_n::HALF_PI`: Shared π constants
+- `ilds::DEFAULT_SCALE`: Default integer van der Corput scale (10)
+
+## Command-line Tool
+
+The crate ships an `ldsgen` binary mirroring the C++ `LdsGen` standalone target:
+
+```bash
+cargo run --bin ldsgen -- --sequence vdc --count 5 --base 2
+cargo run --bin ldsgen -- --sequence sphere --count 3
+cargo run --bin ldsgen -- --help
+```
+
+Supported sequences are `vdc`, `halton`, `circle`, `disk`, and `sphere`. Pass
+`--logger` to append progress messages to `ldsgen.log`.
+
+## Logging
+
+`lds_rs::logger` provides the same file-based logging as the C++ helper:
+
+```rust
+use lds_rs::logger::log_to_file;
+
+log_to_file("generated 1000 points").unwrap();
+```
+
+With the `env_logger` feature, `logger::log_with_log` forwards to the `log`
+facade; with the `tracing` feature, `logger::log_with_tracing` forwards to
+`tracing`.
 
 ## Examples
 

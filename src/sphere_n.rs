@@ -14,11 +14,21 @@
 //! low-discrepancy sequences.
 
 use crate::{Sphere, VdCorput};
-use std::f64::consts::PI;
 use std::sync::{Arc, LazyLock, Mutex};
 
-/// Simple implementation of numpy.linspace
-fn linspace(start: f64, stop: f64, num: usize) -> Vec<f64> {
+pub use std::f64::consts::PI;
+
+/// Number of interpolation points in the sphere mapping tables.
+pub const TABLE_SIZE: usize = 300;
+
+/// Half of π.
+pub const HALF_PI: f64 = PI / 2.0;
+
+/// Simple implementation of `numpy.linspace`.
+///
+/// Returns `num` evenly spaced values over the inclusive interval
+/// `[start, stop]`. A single point yields `[start]`.
+pub fn linspace(start: f64, stop: f64, num: usize) -> Vec<f64> {
     if num == 1 {
         return vec![start];
     }
@@ -26,8 +36,19 @@ fn linspace(start: f64, stop: f64, num: usize) -> Vec<f64> {
     (0..num).map(|i| start + i as f64 * step).collect()
 }
 
-/// Simple implementation of numpy.interp for 1D interpolation
-fn simple_interp(x: f64, xp: &[f64], yp: &[f64]) -> f64 {
+/// Simple implementation of `numpy.interp` for one-dimensional data.
+///
+/// Values outside the range of `xp` are clamped to the first/last `yp`
+/// value, matching the C++ `simple_interp` helper.
+///
+/// # Panics
+///
+/// Panics when `xp` or `yp` is empty or their lengths differ.
+pub fn simple_interp(x: f64, xp: &[f64], yp: &[f64]) -> f64 {
+    assert!(
+        !xp.is_empty() && xp.len() == yp.len(),
+        "x_points and y_points must be non-empty and same size"
+    );
     if x <= xp[0] {
         return yp[0];
     }
@@ -46,50 +67,49 @@ fn simple_interp(x: f64, xp: &[f64], yp: &[f64]) -> f64 {
     yp[i] + t * (yp[i + 1] - yp[i])
 }
 
-/// Precomputed tables for sphere generation
-struct SphereTables {
-    x: Vec<f64>,
-    neg_cosine: Vec<f64>,
-    sine: Vec<f64>,
-    f2: Vec<f64>,
-    half_pi: f64,
-}
+/// Precomputed angle table `X = linspace(0, PI, TABLE_SIZE)`.
+pub static X: LazyLock<Vec<f64>> = LazyLock::new(|| linspace(0.0, PI, TABLE_SIZE));
+
+/// Precomputed table of `-cos(X)` values.
+pub static NEG_COSINE: LazyLock<Vec<f64>> = LazyLock::new(|| X.iter().map(|&x| -x.cos()).collect());
+
+/// Precomputed table of `sin(X)` values.
+pub static SINE: LazyLock<Vec<f64>> = LazyLock::new(|| X.iter().map(|&x| x.sin()).collect());
+
+/// Precomputed table of `(X + NEG_COSINE * SINE) / 2` values.
+pub static F2: LazyLock<Vec<f64>> = LazyLock::new(|| {
+    X.iter()
+        .zip(NEG_COSINE.iter())
+        .zip(SINE.iter())
+        .map(|((&x, &neg_cosine), &sine)| (x + neg_cosine * sine) / 2.0)
+        .collect()
+});
+
+/// Accessors for the precomputed tables used by the sphere generators.
+struct SphereTables;
 
 impl SphereTables {
-    fn new() -> Self {
-        let x = linspace(0.0, PI, 300);
-        let neg_cosine = x.iter().map(|&x| -x.cos()).collect();
-        let sine = x.iter().map(|&x| x.sin()).collect();
-        let f2 = x
-            .iter()
-            .zip(&neg_cosine)
-            .zip(&sine)
-            .map(|((&x, &nc), &s)| (x + nc * s) / 2.0)
-            .collect();
-        let half_pi = PI / 2.0;
-
-        Self {
-            x,
-            neg_cosine,
-            sine,
-            f2,
-            half_pi,
-        }
-    }
-
-    fn get(&self) -> (&[f64], &[f64], &[f64], &[f64], f64) {
+    fn get(
+        &self,
+    ) -> (
+        &'static [f64],
+        &'static [f64],
+        &'static [f64],
+        &'static [f64],
+        f64,
+    ) {
         (
-            &self.x,
-            &self.neg_cosine,
-            &self.sine,
-            &self.f2,
-            self.half_pi,
+            X.as_slice(),
+            NEG_COSINE.as_slice(),
+            SINE.as_slice(),
+            F2.as_slice(),
+            HALF_PI,
         )
     }
 }
 
-/// Thread-safe cached sphere tables
-static SPHERE_TABLES: LazyLock<SphereTables> = LazyLock::new(SphereTables::new);
+/// Thread-safe access to the sphere mapping tables.
+static SPHERE_TABLES: SphereTables = SphereTables;
 
 const TP_CACHE_MAX: usize = 64;
 
@@ -101,14 +121,14 @@ fn tp_cache_get(n: usize) -> Arc<[f64]> {
 
     while cache.len() <= n && cache.len() < TP_CACHE_MAX {
         let new_n = cache.len();
-        let x = &SPHERE_TABLES.x;
-        let neg_cosine = &SPHERE_TABLES.neg_cosine;
-        let sine = &SPHERE_TABLES.sine;
+        let x = X.as_slice();
+        let neg_cosine = NEG_COSINE.as_slice();
+        let sine = SINE.as_slice();
 
         let tp: Arc<[f64]> = if new_n == 0 {
-            Arc::from(x.clone().into_boxed_slice())
+            Arc::from(x)
         } else if new_n == 1 {
-            Arc::from(neg_cosine.clone().into_boxed_slice())
+            Arc::from(neg_cosine)
         } else {
             let tp_minus2 = &cache[new_n - 2];
             let v: Vec<f64> = x
@@ -138,15 +158,15 @@ fn tp_cache_get(n: usize) -> Arc<[f64]> {
 /// appropriate parity base case (Tp(0)=X for even n, Tp(1)=neg_cosine for odd).
 fn compute_tp_arc(n: usize) -> Arc<[f64]> {
     if n == 0 {
-        return Arc::from(SPHERE_TABLES.x.clone().into_boxed_slice());
+        return Arc::from(X.as_slice());
     }
     if n == 1 {
-        return Arc::from(SPHERE_TABLES.neg_cosine.clone().into_boxed_slice());
+        return Arc::from(NEG_COSINE.as_slice());
     }
 
-    let x = &SPHERE_TABLES.x;
-    let neg_cosine = &SPHERE_TABLES.neg_cosine;
-    let sine = &SPHERE_TABLES.sine;
+    let x = X.as_slice();
+    let neg_cosine = NEG_COSINE.as_slice();
+    let sine = SINE.as_slice();
 
     let even = n % 2 == 0;
     let mut prev: Vec<f64> = if even {
@@ -172,6 +192,18 @@ fn compute_tp_arc(n: usize) -> Arc<[f64]> {
     unreachable!()
 }
 
+/// Compute the `Tp(n)` recurrence table used for sphere mapping.
+///
+/// This is the public equivalent of the C++ `ldsgen::get_tp` helper. The
+/// result always has [`TABLE_SIZE`] entries.
+///
+/// # Arguments
+///
+/// * `n` - The recurrence index.
+pub fn get_tp(n: usize) -> Vec<f64> {
+    tp_cache_get(n).to_vec()
+}
+
 /// Base trait for sphere generators
 ///
 /// This trait defines the common interface for all sphere sequence generators.
@@ -189,6 +221,38 @@ pub trait SphereGen: Send + Sync {
     ///
     /// * `seed` - The seed value that determines the starting point of the sequence
     fn reseed(&mut self, seed: u64);
+
+    /// Number of coordinates in each generated point.
+    fn dim(&self) -> usize;
+
+    /// Generates `n` points into a row-major buffer of size at least `n * dim()`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `out` is shorter than `n * dim()`, mirroring the C++
+    /// `pop_batch(n, span)` contract.
+    fn pop_batch_into(&mut self, n: usize, out: &mut [f64]) {
+        let d = self.dim();
+        assert!(
+            out.len() >= n * d,
+            "pop_batch_into: output buffer too small"
+        );
+        for i in 0..n {
+            let point = self.pop();
+            debug_assert_eq!(point.len(), d);
+            out[i * d..(i + 1) * d].copy_from_slice(&point);
+        }
+    }
+
+    /// Generates `n` points into a freshly allocated row-major buffer.
+    ///
+    /// The returned vector has `n * dim()` elements; point `i` occupies
+    /// `out[i * dim()..(i + 1) * dim()]`.
+    fn pop_batch(&mut self, n: usize) -> Vec<f64> {
+        let mut out = vec![0.0; n * self.dim()];
+        self.pop_batch_into(n, &mut out);
+        out
+    }
 }
 
 impl SphereGen for Sphere {
@@ -200,6 +264,84 @@ impl SphereGen for Sphere {
     #[inline]
     fn reseed(&mut self, seed: u64) {
         Sphere::reseed(self, seed);
+    }
+
+    #[inline]
+    fn dim(&self) -> usize {
+        3
+    }
+
+    fn pop_batch_into(&mut self, n: usize, out: &mut [f64]) {
+        assert!(
+            out.len() >= n * 3,
+            "Sphere::pop_batch_into: output buffer too small"
+        );
+        for i in 0..n {
+            let point = Sphere::pop(self);
+            out[i * 3..(i + 1) * 3].copy_from_slice(&point);
+        }
+    }
+}
+
+/// Adapter exposing [`Sphere`] through the [`SphereGen`] interface.
+///
+/// This mirrors the C++ `SphereWrapper` class and always produces
+/// three-dimensional points.
+///
+/// # Examples
+///
+/// ```
+/// use lds_rs::sphere_n::{SphereGen, SphereWrapper};
+/// let mut sgen = SphereWrapper::new(&[2, 3]);
+/// sgen.reseed(0);
+/// let point = sgen.pop();
+/// assert_eq!(point.len(), 3);
+/// assert_eq!(sgen.dim(), 3);
+/// ```
+pub struct SphereWrapper {
+    sphere: Sphere,
+}
+
+impl SphereWrapper {
+    /// Creates a new wrapper around a [`Sphere`] generator.
+    ///
+    /// # Arguments
+    ///
+    /// * `base` - At least two bases; the first two are used for the sphere
+    ///   generator.
+    pub fn new(base: &[u64]) -> Self {
+        assert!(base.len() >= 2, "SphereWrapper requires at least 2 bases");
+        Self {
+            sphere: Sphere::new([base[0], base[1]]),
+        }
+    }
+}
+
+impl SphereGen for SphereWrapper {
+    #[inline]
+    fn pop(&mut self) -> Vec<f64> {
+        Sphere::pop(&mut self.sphere).to_vec()
+    }
+
+    #[inline]
+    fn reseed(&mut self, seed: u64) {
+        Sphere::reseed(&mut self.sphere, seed);
+    }
+
+    #[inline]
+    fn dim(&self) -> usize {
+        3
+    }
+
+    fn pop_batch_into(&mut self, n: usize, out: &mut [f64]) {
+        assert!(
+            out.len() >= n * 3,
+            "SphereWrapper::pop_batch_into: output buffer too small"
+        );
+        for i in 0..n {
+            let point = Sphere::pop(&mut self.sphere);
+            out[i * 3..(i + 1) * 3].copy_from_slice(&point);
+        }
     }
 }
 
@@ -220,6 +362,12 @@ pub struct Sphere3 {
 }
 
 impl Sphere3 {
+    /// Dimension of every generated point (always 4).
+    #[inline]
+    pub const fn dim() -> usize {
+        4
+    }
+
     /// Creates a new 3-Sphere generator
     ///
     /// # Arguments
@@ -231,6 +379,25 @@ impl Sphere3 {
             vdc: VdCorput::new(base[0]),
             sphere2: Sphere::new([base[1], base[2]]),
         }
+    }
+
+    /// Generates the next point as a fixed-size array (no heap allocation).
+    ///
+    /// The point lies on the unit 3-sphere $$ S^3 $$ using the
+    /// covariance-mapping technique:
+    ///
+    /// $$ \theta = \frac{\pi}{2} v, \quad \chi = F_2^{-1}(\theta), \quad (\sin\chi \cdot \mathbf{s},\; \cos\chi) $$
+    ///
+    /// where $$ \mathbf{s} \in S^2 $$ is a uniform point on the 2-sphere
+    /// and $$ F_2(\chi) $$ is the marginal CDF for dimension 2.
+    pub fn pop_array(&mut self) -> [f64; 4] {
+        let tables = SPHERE_TABLES.get();
+        let ti = tables.4 * self.vdc.pop();
+        let xi = simple_interp(ti, tables.3, tables.0);
+        let (sinxi, cosxi) = xi.sin_cos();
+
+        let point = self.sphere2.pop();
+        [sinxi * point[0], sinxi * point[1], sinxi * point[2], cosxi]
     }
 
     /// Returns the current index (number of points generated so far)
@@ -251,31 +418,30 @@ impl Sphere3 {
 }
 
 impl SphereGen for Sphere3 {
-    /// Next point on $$ S^3 $$ using the covariance-mapping technique.
-    ///
-    /// $$ \theta = \frac{\pi}{2} v, \quad \chi = F_2^{-1}(\theta), \quad (\sin\chi \cdot \mathbf{s},\; \cos\chi) $$
-    ///
-    /// where $$ \mathbf{s} \in S^2 $$ is a uniform point on the 2-sphere
-    /// and $$ F_2(\chi) $$ is the marginal CDF for dimension 2.
+    #[inline]
     fn pop(&mut self) -> Vec<f64> {
-        let tables = SPHERE_TABLES.get();
-        let ti = tables.4 * self.vdc.pop();
-        let xi = simple_interp(ti, tables.3, tables.0);
-        let cosxi = xi.cos();
-        let sinxi = xi.sin();
-
-        let sphere2_point = self.sphere2.pop();
-        let mut result = Vec::with_capacity(4);
-        for &s in &sphere2_point {
-            result.push(sinxi * s);
-        }
-        result.push(cosxi);
-        result
+        self.pop_array().to_vec()
     }
 
     fn reseed(&mut self, seed: u64) {
         self.vdc.reseed(seed);
         self.sphere2.reseed(seed);
+    }
+
+    #[inline]
+    fn dim(&self) -> usize {
+        Self::dim()
+    }
+
+    fn pop_batch_into(&mut self, n: usize, out: &mut [f64]) {
+        const D: usize = 4;
+        assert!(
+            out.len() >= n * D,
+            "Sphere3::pop_batch_into: output buffer too small"
+        );
+        for i in 0..n {
+            out[i * D..(i + 1) * D].copy_from_slice(&self.pop_array());
+        }
     }
 }
 
@@ -358,7 +524,7 @@ impl SphereGen for SphereN {
 
         let vd = self.vdc.pop();
         let ti = self.tp_start + self.range * vd; // map to [t0, tm-1]
-        let xi = simple_interp(ti, &self.tp, &SPHERE_TABLES.x);
+        let xi = simple_interp(ti, &self.tp, X.as_slice());
         let sinphi = xi.sin();
 
         let sphere_point = self.s_gen.pop();
@@ -373,6 +539,41 @@ impl SphereGen for SphereN {
     fn reseed(&mut self, seed: u64) {
         self.vdc.reseed(seed);
         self.s_gen.reseed(seed);
+    }
+
+    #[inline]
+    fn dim(&self) -> usize {
+        self.n + 2
+    }
+
+    fn pop_batch_into(&mut self, n: usize, out: &mut [f64]) {
+        let d = self.dim();
+        assert!(
+            out.len() >= n * d,
+            "SphereN::pop_batch_into: output buffer too small"
+        );
+
+        let child_dim = d - 1;
+        let mut child = vec![0.0; n * child_dim];
+        self.s_gen.pop_batch_into(n, &mut child);
+
+        let tables = SPHERE_TABLES.get();
+        for i in 0..n {
+            let vd = self.vdc.pop();
+            let xi = if self.n == 2 {
+                simple_interp(tables.4 * vd, tables.3, tables.0)
+            } else {
+                simple_interp(self.tp_start + self.range * vd, &self.tp, tables.0)
+            };
+            let (sinxi, cosxi) = xi.sin_cos();
+
+            let row = &mut out[i * d..(i + 1) * d];
+            let child_row = &child[i * child_dim..(i + 1) * child_dim];
+            for j in 0..child_dim {
+                row[j] = child_row[j] * sinxi;
+            }
+            row[child_dim] = cosxi;
+        }
     }
 }
 
@@ -1176,11 +1377,144 @@ mod tests {
     fn test_arc_sharing() {
         let _s1 = Sphere3::new(&[2, 3, 5]);
         let _s2 = Sphere3::new(&[3, 5, 7]);
-        assert_eq!(SPHERE_TABLES.x.len(), 300);
+        assert_eq!(X.len(), TABLE_SIZE);
 
         let tp4 = tp_cache_get(3);
         let _n1 = SphereN::new(&[2, 3, 5, 7]);
         let _n2 = SphereN::new(&[3, 5, 7, 11]);
-        assert_eq!(tp4.len(), 300);
+        assert_eq!(tp4.len(), TABLE_SIZE);
+    }
+
+    #[test]
+    fn test_public_tables_and_get_tp() {
+        assert_eq!(X.len(), TABLE_SIZE);
+        assert_eq!(NEG_COSINE.len(), TABLE_SIZE);
+        assert_eq!(SINE.len(), TABLE_SIZE);
+        assert_eq!(F2.len(), TABLE_SIZE);
+        assert_eq!(HALF_PI, PI / 2.0);
+
+        assert_eq!(get_tp(0).as_slice(), X.as_slice());
+        assert_eq!(get_tp(1).as_slice(), NEG_COSINE.as_slice());
+        assert_eq!(get_tp(2).len(), TABLE_SIZE);
+
+        for i in 0..TABLE_SIZE {
+            let expected = (X[i] + NEG_COSINE[i] * SINE[i]) / 2.0;
+            assert_relative_eq!(F2[i], expected, epsilon = 1e-12);
+        }
+    }
+
+    #[test]
+    fn test_sphere3_dim_and_pop_batch() {
+        assert_eq!(Sphere3::dim(), 4);
+
+        let mut reference = Sphere3::new(&[2, 3, 5]);
+        reference.reseed(0);
+        assert_eq!(reference.dim(), 4);
+        let expected: Vec<Vec<f64>> = (0..20).map(|_| reference.pop()).collect();
+
+        let mut batched = Sphere3::new(&[2, 3, 5]);
+        batched.reseed(0);
+        let out = batched.pop_batch(20);
+        assert_eq!(out.len(), 20 * 4);
+        for i in 0..20 {
+            for j in 0..4 {
+                assert_relative_eq!(out[i * 4 + j], expected[i][j], epsilon = 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn test_sphere3_pop_array_matches_pop() {
+        let mut array_gen = Sphere3::new(&[3, 5, 7]);
+        let mut vec_gen = Sphere3::new(&[3, 5, 7]);
+        array_gen.reseed(0);
+        vec_gen.reseed(0);
+
+        for _ in 0..10 {
+            let array_point = array_gen.pop_array();
+            let vec_point = vec_gen.pop();
+            assert_eq!(array_point.len(), 4);
+            assert_eq!(vec_point.len(), 4);
+            for j in 0..4 {
+                assert_relative_eq!(array_point[j], vec_point[j], epsilon = 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn test_spheren_dim_and_pop_batch() {
+        let mut reference = SphereN::new(&[2, 3, 5, 7]);
+        reference.reseed(0);
+        assert_eq!(reference.dim(), 5);
+        let expected: Vec<Vec<f64>> = (0..20).map(|_| reference.pop()).collect();
+
+        let mut batched = SphereN::new(&[2, 3, 5, 7]);
+        batched.reseed(0);
+        let out = batched.pop_batch(20);
+        assert_eq!(out.len(), 20 * 5);
+        for i in 0..20 {
+            for j in 0..5 {
+                assert_relative_eq!(out[i * 5 + j], expected[i][j], epsilon = 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn test_sphere_wrapper_pop_batch() {
+        let mut reference = SphereWrapper::new(&[2, 3]);
+        reference.reseed(0);
+        assert_eq!(reference.dim(), 3);
+        let expected: Vec<Vec<f64>> = (0..20).map(|_| reference.pop()).collect();
+
+        let mut batched = SphereWrapper::new(&[2, 3]);
+        batched.reseed(0);
+        let d = batched.dim();
+        assert_eq!(d, 3);
+        let mut out = vec![0.0; 20 * d];
+        batched.pop_batch_into(20, &mut out);
+        for i in 0..20 {
+            for j in 0..d {
+                assert_relative_eq!(out[i * d + j], expected[i][j], epsilon = 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn test_pop_batch_advances_state_consistently() {
+        let base = [2, 3, 5, 7];
+        let mut mixed = SphereN::new(&base);
+        mixed.reseed(0);
+
+        let mut sequence = vec![mixed.pop(), mixed.pop()];
+        let d = mixed.dim();
+        let chunk = mixed.pop_batch(3);
+        for i in 0..3 {
+            sequence.push(chunk[i * d..(i + 1) * d].to_vec());
+        }
+
+        let mut reference = SphereN::new(&base);
+        reference.reseed(0);
+        for expected in &sequence {
+            let point = reference.pop();
+            for j in 0..d {
+                assert_relative_eq!(expected[j], point[j], epsilon = 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "output buffer too small")]
+    fn test_sphere3_pop_batch_rejects_undersized_buffer() {
+        let mut sgen = Sphere3::new(&[2, 3, 5]);
+        let mut tiny = [0.0; 3];
+        sgen.pop_batch_into(1, &mut tiny);
+    }
+
+    #[test]
+    #[should_panic(expected = "output buffer too small")]
+    fn test_spheren_pop_batch_rejects_undersized_buffer() {
+        let mut sgen = SphereN::new(&[2, 3, 5, 7]);
+        let mut tiny = [0.0; 4];
+        sgen.pop_batch_into(1, &mut tiny);
     }
 }

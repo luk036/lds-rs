@@ -14,6 +14,8 @@
 //! 5. Sphere sequence
 //! 6. 3-Sphere Hopf sequence
 //! 7. N-dimensional Halton sequence
+//! 8. 3-Sphere and n-sphere sequences ([`sphere_n`]) with batch generation
+//!    ([`sphere_n::SphereGen::pop_batch`])
 //!
 //! Each generator takes specific inputs, usually in the form of base numbers or sequences of base numbers. These bases determine how the sequences are generated. The generators produce outputs in the form of floating-point numbers or vectors of floating-point numbers, depending on the dimensionality of the sequence.
 //!
@@ -83,6 +85,16 @@ pub const TWO_PI: f64 = 2.0 * PI;
 
 /// Maximum number of digits for van der Corput sequence
 pub const MAX_DIGITS: usize = 64;
+
+/// Maximum number of reversed bits (alias of [`MAX_DIGITS`]).
+///
+/// Matches the C++ `ldsgen::MAX_REVERSE_BITS` constant.
+pub const MAX_REVERSE_BITS: usize = MAX_DIGITS;
+
+/// Factor used to map `[0, 1]` values into `[-1, 1]` for sphere projection.
+///
+/// Matches the C++ `ldsgen::MAPPING_FACTOR` constant.
+pub const MAPPING_FACTOR: f64 = 2.0;
 
 /// van der Corput sequence function
 ///
@@ -747,7 +759,7 @@ impl Sphere {
     ///
     /// The sequence counter stays untouched; `pop()` and `peek()` build on this.
     pub fn value_at(&self, n: u64) -> [f64; 3] {
-        let cosphi = 2.0 * self.vdcgen.value_at(n) - 1.0; // map to [-1, 1]
+        let cosphi = MAPPING_FACTOR * self.vdcgen.value_at(n) - 1.0; // map to [-1, 1]
         let sinphi = (1.0 - cosphi * cosphi).sqrt(); // cylindrical mapping
         let [cos, sin] = self.cirgen.value_at(n);
         [sinphi * cos, sinphi * sin, cosphi]
@@ -1035,8 +1047,31 @@ pub const PRIME_TABLE: [u64; 1000] = [
     7853, 7867, 7873, 7877, 7879, 7883, 7901, 7907, 7919,
 ];
 
+/// Returns the prime at `index` from [`PRIME_TABLE`].
+///
+/// This helper mirrors the C++ `ldsgen::dummy` function, which exposes the
+/// internal prime table used to select sequence bases.
+///
+/// # Panics
+///
+/// Panics when `index >= PRIME_TABLE.len()`.
+///
+/// # Examples
+///
+/// ```
+/// use lds_rs::dummy;
+/// assert_eq!(dummy(15), 53);
+/// ```
+#[inline]
+pub fn dummy(index: usize) -> u64 {
+    PRIME_TABLE[index]
+}
+
 /// Integer low-discrepancy sequence generators
 pub mod ilds;
+
+/// Logging helpers mirroring the C++ logger.
+pub mod logger;
 
 /// N-dimensional sphere sequence generators
 pub mod sphere_n;
@@ -1194,6 +1229,26 @@ mod tests {
 
         // Check a prime near the end
         assert_eq!(PRIME_TABLE[999], 7919);
+    }
+
+    #[test]
+    fn test_dummy() {
+        assert_eq!(dummy(0), 2);
+        assert_eq!(dummy(15), 53); // matches the C++ test
+        assert_eq!(dummy(999), 7919);
+    }
+
+    #[test]
+    fn test_public_constants() {
+        assert_eq!(MAX_REVERSE_BITS, MAX_DIGITS);
+        assert_eq!(MAX_REVERSE_BITS, 64);
+        assert_eq!(MAPPING_FACTOR, 2.0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_dummy_out_of_range() {
+        let _ = dummy(PRIME_TABLE.len());
     }
 
     // Additional comprehensive tests for edge cases and different bases

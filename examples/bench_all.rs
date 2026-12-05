@@ -71,4 +71,25 @@ fn main() {
     bench!("SphereN [2,3,5,7,11] Vec<f64>(6)", 50_000, {
         std::hint::black_box(sn5.pop());
     });
+
+    // ----- Sphere-N batch generation (mirrors the C++ BM_sphere benches) -----
+    println!("\n=== Sphere-N batch generation ===\n");
+
+    let mut s3b = Sphere3::new(&[2, 3, 5]);
+    s3b.reseed(0);
+    bench!("Sphere3 pop_batch(1024)", 1_000, {
+        std::hint::black_box(s3b.pop_batch(1024));
+    });
+
+    let mut sn4b = SphereN::new(&[2, 3, 5, 7]);
+    sn4b.reseed(0);
+    bench!("SphereN [2,3,5,7] pop_batch(1024)", 1_000, {
+        std::hint::black_box(sn4b.pop_batch(1024));
+    });
+
+    let mut sn5b = SphereN::new(&[2, 3, 5, 7, 11]);
+    sn5b.reseed(0);
+    bench!("SphereN [2,3,5,7,11] pop_batch(1024)", 1_000, {
+        std::hint::black_box(sn5b.pop_batch(1024));
+    });
 }

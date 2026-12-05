@@ -33,6 +33,10 @@ log = { version = "0.4.32", optional = true }
 approx = "0.5"  # For floating point comparisons in tests
 dhat = "0.3"    # Heap profiling for memory usage verification
 
+[[bin]]
+name = "ldsgen"
+path = "src/bin/ldsgen.rs"
+
 [[example]]
 name = "tracing_example"
 required-features = ["tracing"]

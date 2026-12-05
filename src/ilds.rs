@@ -12,6 +12,11 @@ use std::sync::atomic::AtomicU64;
 /// Maximum number of digits for integer van der Corput sequence
 const MAX_DIGITS: usize = 64;
 
+/// Default number of digits used by the integer van der Corput generator.
+///
+/// Matches the C++ `ildsgen::DEFAULT_SCALE` constant.
+pub const DEFAULT_SCALE: u32 = 10;
+
 /// Integer van der Corput sequence generator
 ///
 /// Generates integer values of the van der Corput sequence with a specified scale.
@@ -85,10 +90,10 @@ crate::impl_generator_protocol!(VdCorput, u64);
 impl Default for VdCorput {
     /// Creates a default integer van der Corput generator
     ///
-    /// Defaults to base 2 with scale 10 (produces values in range [0, 1024))
+    /// Defaults to base 2 with [`DEFAULT_SCALE`] (produces values in range [0, 1024))
     #[inline]
     fn default() -> Self {
-        Self::new(2, 10)
+        Self::new(2, DEFAULT_SCALE)
     }
 }
 
@@ -329,6 +334,13 @@ mod tests {
         let vdc_default = VdCorput::default();
         assert_eq!(vdc_default.base, 2);
         assert_eq!(vdc_default.factor_lst[0] * vdc_default.base, 1024);
+    }
+
+    #[test]
+    fn test_ilds_default_scale_constant() {
+        assert_eq!(DEFAULT_SCALE, 10);
+        let vdc = VdCorput::default();
+        assert_eq!(vdc.factor_lst[0] * vdc.base, 1024);
     }
 
     #[test]
